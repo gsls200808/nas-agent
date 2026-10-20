@@ -274,21 +274,28 @@ const cascaderProps = shallowRef({
 
 let timer = null
 
-async function refresh() {
-  loading.value = true
+async function refresh(silent = false) {
+  if (!silent) loading.value = true
   try {
-    tasks.value = (await listTransferTasks()) || []
+    const list = (await listTransferTasks()) || []
+    // 数据没变化时不替换，避免表格频繁重渲染
+    if (JSON.stringify(list) !== JSON.stringify(tasks.value)) {
+      tasks.value = list
+    }
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
 async function poll() {
-  try {
-    await refresh()
-  } catch (e) { /* 轮询失败忽略 */ }
+  // 页面在后台标签页时不请求，降低无谓开销
+  if (!document.hidden) {
+    try {
+      await refresh(true) // 静默轮询：不显示 loading 遮罩，避免遮挡行内操作按钮
+    } catch (e) { /* 轮询失败忽略 */ }
+  }
   const active = tasks.value.some((t) => t.status === 'pending' || t.status === 'running')
-  timer = setTimeout(poll, active ? 1000 : 5000)
+  timer = setTimeout(poll, document.hidden ? 30000 : active ? 3000 : 10000)
 }
 
 function startPolling() {

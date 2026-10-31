@@ -71,6 +71,7 @@ type BotService struct {
 	searchSvc    *MusicSearchService
 	videoSvc     *VideoService
 	serverCmdSvc *ServerCommandService
+	lyricsSvc    *LyricsService
 
 	mu      sync.RWMutex
 	running map[int64]context.CancelFunc // bot_account.id → cancel
@@ -119,6 +120,7 @@ func NewBotService() *BotService {
 		searchSvc:    NewMusicSearchService(),
 		videoSvc:     NewVideoService(),
 		serverCmdSvc: NewServerCommandService(),
+		lyricsSvc:    NewLyricsService(),
 		running:      make(map[int64]context.CancelFunc),
 		pending:      make(map[string]*PendingSelection),
 	}
@@ -675,6 +677,11 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 	case strings.HasPrefix(text, "看电影 "):
 		keyword := strings.TrimSpace(strings.TrimPrefix(text, "看电影 "))
 		s.handleWatchMovie(ctx, accountID, userID, msger, chatKey, keyword)
+	case text == "匹配歌词" || text == "歌词匹配":
+		s.handleMatchLyrics(ctx, userID, msger, "")
+	case strings.HasPrefix(text, "匹配歌词 ") || strings.HasPrefix(text, "歌词匹配 "):
+		keyword := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "匹配歌词 "), "歌词匹配 "))
+		s.handleMatchLyrics(ctx, userID, msger, keyword)
 	case text == "服务器":
 		_ = msger.SendText(ctx, "格式：服务器 名称 重启 / 服务器 名称 更新DDNS")
 	case strings.HasPrefix(text, "服务器 "):
@@ -701,6 +708,34 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 		}
 		// 不认识的指令，不回复
 	}
+}
+
+// handleMatchLyrics 处理「匹配歌词」指令：批量为音乐目录歌曲匹配 .lrc 歌词（LRCLIB，按时长±2s 匹配）。
+// 批量任务可能耗时较长，先回复开始提示，任务在后台执行，完成后发送结果。
+func (s *BotService) handleMatchLyrics(ctx context.Context, userID int64, msger chatMessenger, keyword string) {
+	scope := "全部歌曲"
+	if keyword != "" {
+		scope = "包含「" + keyword + "」的歌曲"
+	}
+	_ = msger.SendText(ctx, "开始为"+scope+"匹配歌词（LRCLIB，按歌名+时长匹配）…\n完成后会发送结果，期间请勿重复发送指令")
+
+	util.Logger.Infof("机器人收到歌词匹配指令 keyword=%q", keyword)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				util.Logger.Errorf("歌词匹配任务 panic: %v", r)
+			}
+		}()
+		stats, err := s.lyricsSvc.MatchLyrics(userID, keyword, func(done, total int) {
+			_ = msger.SendText(ctx, fmt.Sprintf("歌词匹配进度: %d/%d", done, total))
+		})
+		if err != nil {
+			util.Logger.Warnf("歌词匹配失败: %v", err)
+			_ = msger.SendText(ctx, "歌词匹配失败："+err.Error())
+			return
+		}
+		_ = msger.SendText(ctx, FormatLyricsResult(stats, keyword))
+	}()
 }
 
 // handleServerManage 处理「服务器 名称 重启 / 服务器 名称 更新DDNS」指令。

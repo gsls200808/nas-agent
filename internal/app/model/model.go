@@ -15,6 +15,12 @@ type RemoteServer struct {
 	Workgroup string    `json:"workgroup"`          // SMB 工作组/域（默认 WORKGROUP）
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
+
+	// 容量配额（仅 SMB / WebDAV 采集，-1 表示未知；每天刷新一次）
+	QuotaTotal   int64      `json:"quotaTotal"`
+	QuotaUsed    int64      `json:"quotaUsed"`
+	QuotaFree    int64      `json:"quotaFree"`
+	QuotaChecked *time.Time `json:"quotaCheckedAt,omitempty"` // 最近一次采集时间
 }
 
 // User Web 管理后台用户

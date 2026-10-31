@@ -346,6 +346,80 @@ func (c *Client) Remove(p string) error {
 	return nil
 }
 
+// Quota 查询容量（RFC 4331：quota-available-bytes / quota-used-bytes）
+// 服务器若不返回这两个属性（多数普通 WebDAV 不实现），返回错误由调用方显示“未知”。
+func (c *Client) Quota() (spec.Quota, error) {
+	const body = `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop>
+<D:quota-available-bytes/><D:quota-used-bytes/>
+</D:prop></D:propfind>`
+	ctx, cancel := metaCtx()
+	defer cancel()
+	resp, err := c.do(ctx, "PROPFIND", c.fullURL("/"), strings.NewReader(body), int64(len(body)),
+		map[string]string{
+			"Depth":        "0",
+			"Content-Type": "application/xml; charset=utf-8",
+		})
+	if err != nil {
+		return spec.Quota{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus {
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return spec.Quota{}, fmt.Errorf("webdav: quota PROPFIND status %d: %s", resp.StatusCode, strings.TrimSpace(string(buf)))
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return spec.Quota{}, err
+	}
+	var ms quotaMultistatus
+	if err := xml.Unmarshal(data, &ms); err != nil {
+		return spec.Quota{}, fmt.Errorf("webdav: parse quota: %w", err)
+	}
+	var avail, used *int64
+	for _, r := range ms.Responses {
+		for _, ps := range r.Propstat {
+			if !strings.Contains(ps.Status, "200") {
+				continue
+			}
+			if ps.Prop.Available != nil {
+				avail = ps.Prop.Available
+			}
+			if ps.Prop.Used != nil {
+				used = ps.Prop.Used
+			}
+		}
+	}
+	// 两个属性都缺失说明服务器不支持配额查询
+	if avail == nil && used == nil {
+		return spec.Quota{}, fmt.Errorf("webdav: 服务器未提供配额信息")
+	}
+	var a, u int64
+	if avail != nil {
+		a = *avail
+	}
+	if used != nil {
+		u = *used
+	}
+	return spec.Quota{Total: a + u, Used: u, Free: a}, nil
+}
+
+// quotaMultistatus PROPFIND 配额属性响应
+type quotaMultistatus struct {
+	Responses []struct {
+		Propstat []struct {
+			Status string        `xml:"status"`
+			Prop   msQuotaProp   `xml:"prop"`
+		} `xml:"propstat"`
+	} `xml:"response"`
+}
+
+// msQuotaProp 仅解析配额相关属性；缺失时为 nil
+type msQuotaProp struct {
+	Available *int64 `xml:"quota-available-bytes"`
+	Used      *int64 `xml:"quota-used-bytes"`
+}
+
 // Rename 重命名/移动
 func (c *Client) Rename(from, to string) error {
 	ctx, cancel := metaCtx()

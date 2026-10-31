@@ -19,6 +19,19 @@ type Config struct {
 	Workgroup string // SMB 工作组/域（默认 WORKGROUP）
 }
 
+// Quota 存储容量信息（字节）
+type Quota struct {
+	Total int64 // 总容量
+	Used  int64 // 已用
+	Free  int64 // 可用
+}
+
+// QuotaProvider 可选能力：查询共享/挂载点容量。
+// 目前仅 SMB 与 WebDAV 实现；其余协议通过类型断言失败表示不支持。
+type QuotaProvider interface {
+	Quota() (Quota, error)
+}
+
 // Client 协议文件客户端统一接口
 type Client interface {
 	// Open 建立连接并完成认证/挂载

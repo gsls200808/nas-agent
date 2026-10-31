@@ -94,4 +94,6 @@ func Register(r *gin.Engine, auth *service.AuthService, defaultDownloadDir strin
 
 	// 服务启动后恢复所有已登录微信机器人的消息轮询
 	botCtrl.ResumeOnStartup()
+	// 服务器容量配额采集：启动时刷新一次，之后每天刷新一次
+	service.StartQuotaScheduler()
 }

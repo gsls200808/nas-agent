@@ -44,6 +44,10 @@ func migrate() error {
 			password TEXT NOT NULL DEFAULT '',
 			share TEXT NOT NULL DEFAULT '',
 			workgroup TEXT NOT NULL DEFAULT 'WORKGROUP',
+			quota_total INTEGER NOT NULL DEFAULT -1,
+			quota_used INTEGER NOT NULL DEFAULT -1,
+			quota_free INTEGER NOT NULL DEFAULT -1,
+			quota_checked_at DATETIME,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
@@ -260,6 +264,41 @@ func migrate() error {
 			if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
 				rows.Close()
 				return fmt.Errorf("migrate: scan table_info(transfer_task): %w", err)
+			}
+			if name == c.name {
+				exists = true
+			}
+		}
+		rows.Close()
+		if !exists {
+			if _, err := DB.Exec(c.ddl); err != nil {
+				return fmt.Errorf("migrate: %w", err)
+			}
+		}
+	}
+	// remote_server 容量配额列（幂等：仅当列不存在时添加；旧库默认 -1 表示未知）
+	for _, c := range []struct {
+		name string
+		ddl  string
+	}{
+		{"quota_total", "ALTER TABLE remote_server ADD COLUMN quota_total INTEGER NOT NULL DEFAULT -1"},
+		{"quota_used", "ALTER TABLE remote_server ADD COLUMN quota_used INTEGER NOT NULL DEFAULT -1"},
+		{"quota_free", "ALTER TABLE remote_server ADD COLUMN quota_free INTEGER NOT NULL DEFAULT -1"},
+		{"quota_checked_at", "ALTER TABLE remote_server ADD COLUMN quota_checked_at DATETIME"},
+	} {
+		rows, err := DB.Query("PRAGMA table_info(remote_server)")
+		if err != nil {
+			return fmt.Errorf("migrate: pragma table_info(remote_server): %w", err)
+		}
+		exists := false
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notNull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+				rows.Close()
+				return fmt.Errorf("migrate: scan table_info(remote_server): %w", err)
 			}
 			if name == c.name {
 				exists = true

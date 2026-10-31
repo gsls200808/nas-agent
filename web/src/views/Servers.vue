@@ -14,6 +14,16 @@
       <el-table-column prop="port" label="端口" width="80" />
       <el-table-column prop="username" label="用户名" min-width="100" />
       <el-table-column prop="share" label="共享/路径" min-width="120" />
+      <el-table-column label="容量（总 / 已用 / 可用）" min-width="250">
+        <template #default="{ row }">
+          <span v-if="row.quotaTotal > 0">
+            总 {{ fmtSize(row.quotaTotal) }} / 已用 {{ fmtSize(row.quotaUsed) }} / 可用 {{ fmtSize(row.quotaFree) }}
+          </span>
+          <el-tooltip v-else :content="row.quotaCheckedAt ? `最近采集：${fmtTime(row.quotaCheckedAt)}` : '尚未采集'">
+            <span style="color:#909399">未知</span>
+          </el-tooltip>
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="230" fixed="right">
         <template #default="{ row }">
           <el-button size="small" type="success" :loading="row._testing" @click="onTest(row)">测试</el-button>
@@ -92,6 +102,21 @@ function openEdit(row) {
 }
 
 function onProtoChange() { form.port = portDefaults[form.protocol] }
+
+// fmtSize 字节数格式化为可读容量；负数表示未知
+function fmtSize(n) {
+  if (n == null || n < 0) return '未知'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let v = n
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+function fmtTime(v) {
+  const d = new Date(v)
+  return isNaN(d.getTime()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false })
+}
 
 async function onSave() {
   if (!form.name || !form.host) { ElMessage.warning('请填写名称与主机'); return }

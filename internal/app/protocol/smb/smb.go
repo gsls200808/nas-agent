@@ -40,6 +40,7 @@ const (
 	cmdWrite          = 0x0009
 	cmdSetInfo        = 0x000B
 	cmdQueryDirectory = 0x000E
+	cmdQueryInfo      = 0x0010
 )
 
 const (
@@ -467,6 +468,11 @@ func (c *Client) List(dir string) ([]model.FileInfo, error) {
 	if c.conn == nil {
 		return nil, fmt.Errorf("smb: not connected")
 	}
+	return c.list(dir)
+}
+
+// list 列目录（调用方需已持有 c.mu）
+func (c *Client) list(dir string) ([]model.FileInfo, error) {
 	fileID, err := c.create(smbName(dir), true, fileGenericRead, dispOpen, optDir)
 	if err != nil {
 		return nil, err
@@ -702,8 +708,157 @@ func (c *Client) writeChunk(fileID, data []byte, offset uint64) error {
 	return nil
 }
 
-// ---------- Mkdir / Remove / Rename ----------
+// ---------- Quota（共享容量） ----------
 
+// Quota 查询共享容量。
+// 部分设备（如 AirDisk）在共享根上返回的容量远小于真实卷容量，进入子目录后才会返回正确值；
+// 因此当共享根下一级目录少于 10 个时，逐个进入这些目录再查一次容量，并对结果做汇总
+// （完全相同的读数视为同一卷、只计一次；不同卷的容量累加）。
+func (c *Client) Quota() (spec.Quota, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return spec.Quota{}, fmt.Errorf("smb: not connected")
+	}
+
+	quotas := make([]spec.Quota, 0, 11)
+	rootQuota, rootErr := c.quotaAt("")
+	if rootErr == nil {
+		quotas = append(quotas, rootQuota)
+	}
+
+	// 共享根下一级目录少于 10 个时，逐个进入并再查一次容量
+	if dirs, err := c.listDirs(""); err == nil && len(dirs) > 0 && len(dirs) < 10 {
+		for _, name := range dirs {
+			q, qerr := c.quotaAt("/" + name)
+			if qerr != nil {
+				smbLog("子目录 %s 容量查询失败: %v", name, qerr)
+				continue
+			}
+			smbLog("子目录 %s 容量: 总=%d 已用=%d 可用=%d", name, q.Total, q.Used, q.Free)
+			quotas = append(quotas, q)
+		}
+	}
+
+	agg := sumQuotas(quotas)
+	if agg.Total <= 0 {
+		if rootErr != nil {
+			return spec.Quota{}, rootErr
+		}
+		return spec.Quota{}, fmt.Errorf("smb: 未获取到有效容量")
+	}
+	return agg, nil
+}
+
+// quotaAt 打开指定目录（相对共享根）的句柄并查询其所在卷的容量
+func (c *Client) quotaAt(p string) (spec.Quota, error) {
+	fileID, err := c.create(smbName(p), true, fileGenericRead, dispOpen, optDir)
+	if err != nil {
+		return spec.Quota{}, err
+	}
+	defer c.close(fileID)
+
+	var lastErr error
+	for _, class := range []byte{7, 3} { // 7=FileFsFullSizeInformation, 3=FileFsSizeInformation
+		q, err := c.queryFsInfo(fileID, class)
+		if err == nil {
+			return q, nil
+		}
+		lastErr = err
+	}
+	return spec.Quota{}, lastErr
+}
+
+// listDirs 列出目录下的直接子目录（调用方需已持有 c.mu）
+func (c *Client) listDirs(dir string) ([]string, error) {
+	fis, err := c.list(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(fis))
+	for _, fi := range fis {
+		if fi.IsDir && fi.Name != "." && fi.Name != ".." {
+			out = append(out, fi.Name)
+		}
+	}
+	return out, nil
+}
+
+// sumQuotas 汇总多个卷的容量：完全相同的读数视为同一卷只计一次，不同卷累加
+func sumQuotas(qs []spec.Quota) spec.Quota {
+	var out spec.Quota
+	seen := make(map[spec.Quota]struct{}, len(qs))
+	for _, q := range qs {
+		if q.Total <= 0 {
+			continue
+		}
+		if _, ok := seen[q]; ok {
+			continue
+		}
+		seen[q] = struct{}{}
+		out.Total += q.Total
+		out.Used += q.Used
+		out.Free += q.Free
+	}
+	return out
+}
+
+// queryFsInfo 发送 QUERY_INFO（InfoType=FILE_SYSTEM）并解析容量字段
+func (c *Client) queryFsInfo(fileID []byte, class byte) (spec.Quota, error) {
+	body := make([]byte, 40)
+	binary.LittleEndian.PutUint16(body[0:2], 41)
+	body[2] = 2 // SMB2_0_INFO_FILE_SYSTEM
+	body[3] = class
+	binary.LittleEndian.PutUint32(body[4:8], 64) // OutputBufferLength
+	copy(body[24:40], fileID)
+	status, resp, err := c.roundTrip(cmdQueryInfo, body, nil)
+	if err != nil {
+		return spec.Quota{}, err
+	}
+	if status != statusSuccess {
+		return spec.Quota{}, statusErr(status, "query fs info")
+	}
+	off := int(binary.LittleEndian.Uint16(resp[headerLen+2:]))
+	n := int(binary.LittleEndian.Uint32(resp[headerLen+4:]))
+	// class 7 需要 32 字节（TotalAllocationUnits/CallerAvail/ActualAvail/SectorsPerUnit/BytesPerSector）
+	need := 32
+	if class == 3 {
+		need = 24
+	}
+	if n < need || off+n > len(resp) {
+		return spec.Quota{}, fmt.Errorf("smb: invalid fs info buffer (len=%d)", n)
+	}
+	buf := resp[off : off+n]
+	readU64 := func(i int) uint64 { return binary.LittleEndian.Uint64(buf[i : i+8]) }
+	readU32 := func(i int) uint32 { return binary.LittleEndian.Uint32(buf[i : i+4]) }
+
+	var totalUnits, freeUnits uint64
+	var sectorsPerUnit, bytesPerSector uint32
+	switch class {
+	case 7: // FileFsFullSizeInformation: TotalAllocationUnits / ActualAvailableAllocationUnits
+		totalUnits = readU64(0)
+		freeUnits = readU64(16) // ActualAvailableAllocationUnits
+		sectorsPerUnit = readU32(24)
+		bytesPerSector = readU32(28)
+	default: // FileFsSizeInformation: TotalAllocationUnits / AvailableAllocationUnits
+		totalUnits = readU64(0)
+		freeUnits = readU64(8)
+		sectorsPerUnit = readU32(16)
+		bytesPerSector = readU32(20)
+	}
+	unitBytes := uint64(sectorsPerUnit) * uint64(bytesPerSector)
+	if unitBytes == 0 {
+		return spec.Quota{}, fmt.Errorf("smb: zero allocation unit size")
+	}
+	total := totalUnits * unitBytes
+	free := freeUnits * unitBytes
+	if free > total {
+		free = total
+	}
+	return spec.Quota{Total: int64(total), Used: int64(total - free), Free: int64(free)}, nil
+}
+
+// ---------- Mkdir / Remove / Rename ----------
 // Mkdir 创建目录
 func (c *Client) Mkdir(p string) error {
 	c.mu.Lock()

@@ -227,6 +227,67 @@
       </el-alert>
     </el-card>
 
+    <!-- 服务器管理指令 -->
+    <el-card shadow="never" style="margin-top:16px">
+      <template #header>
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <span>服务器管理指令</span>
+          <el-button type="primary" size="small" @click="openServerCmdDialog()">添加服务器</el-button>
+        </div>
+      </template>
+      <el-empty v-if="serverCommands.length === 0" description="尚未配置服务器，添加后可通过机器人发送「服务器 名称 重启」等指令" :image-size="70" />
+      <el-table v-else :data="serverCommands" style="width:100%">
+        <el-table-column prop="name" label="名称" min-width="110" />
+        <el-table-column label="SSH" min-width="190">
+          <template #default="{ row }">{{ row.username }}@{{ row.host }}:{{ row.port }}</template>
+        </el-table-column>
+        <el-table-column prop="restartCmd" label="重启命令" min-width="150" />
+        <el-table-column prop="ddnsScript" label="DDNS 脚本" min-width="130" />
+        <el-table-column label="操作" width="150">
+          <template #default="{ row }">
+            <el-button size="small" @click="openServerCmdDialog(row)">编辑</el-button>
+            <el-button size="small" type="danger" plain @click="onDeleteServerCmd(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-alert type="info" :closable="false" style="margin-top:12px">
+        <p>机器人通过 SSH 在目标服务器执行<b>已配置好</b>的操作，不接受任意命令：</p>
+        <p><b>服务器 名称 重启</b> — 执行该服务器的重启命令</p>
+        <p><b>服务器 名称 更新DDNS</b> — 执行 <b>sh 脚本名</b>（如配置 aaa.sh 则执行 sh aaa.sh）</p>
+      </el-alert>
+    </el-card>
+
+    <!-- 服务器配置弹窗 -->
+    <el-dialog v-model="serverCmdDialogVisible" :title="serverCmdForm.id ? '编辑服务器' : '添加服务器'" width="480px" :close-on-click-modal="false">
+      <el-form label-width="100px">
+        <el-form-item label="名称">
+          <el-input v-model="serverCmdForm.name" placeholder="如：香橙派" maxlength="30" />
+        </el-form-item>
+        <el-form-item label="主机地址">
+          <el-input v-model="serverCmdForm.host" placeholder="SSH 主机，如 192.168.11.50" />
+        </el-form-item>
+        <el-form-item label="端口">
+          <el-input-number v-model="serverCmdForm.port" :min="1" :max="65535" controls-position="right" style="width:140px" />
+        </el-form-item>
+        <el-form-item label="用户名">
+          <el-input v-model="serverCmdForm.username" placeholder="SSH 用户名" />
+        </el-form-item>
+        <el-form-item label="密码">
+          <el-input v-model="serverCmdForm.password" type="password" show-password placeholder="SSH 密码" />
+        </el-form-item>
+        <el-form-item label="重启命令">
+          <el-input v-model="serverCmdForm.restartCmd" placeholder="如：sudo reboot" />
+        </el-form-item>
+        <el-form-item label="DDNS 脚本">
+          <el-input v-model="serverCmdForm.ddnsScript" placeholder="如：aaa.sh（将执行 sh aaa.sh）" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="serverCmdDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="savingServerCmd" @click="onSaveServerCmd">保存</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 夸克网盘 -->
     <el-card shadow="never" style="margin-top:16px">
       <template #header>
@@ -279,6 +340,7 @@ import {
   getBotQRCode, confirmBotLogin, startBot, stopBot,
   getMusicConfig, saveMusicConfig,
   getVideoConfig, saveVideoConfig,
+  getServerCommands, saveServerCommand, deleteServerCommand,
   listServers, listFiles,
   getQuarkStatus, saveQuarkCookie, quarkLogout, getQuarkQRCode, pollQuarkQRCode
 } from '../api'
@@ -798,11 +860,69 @@ async function onQuarkLogout() {
   }
 }
 
+// ---- 服务器管理指令（SSH 重启 / DDNS） ----
+const serverCommands = ref([])
+const serverCmdDialogVisible = ref(false)
+const savingServerCmd = ref(false)
+const serverCmdForm = reactive({
+  id: 0, name: '', host: '', port: 22, username: '', password: '', restartCmd: '', ddnsScript: ''
+})
+
+async function loadServerCommands() {
+  try {
+    serverCommands.value = (await getServerCommands()) || []
+  } catch (e) { /* ignore */ }
+}
+
+function openServerCmdDialog(row) {
+  serverCmdForm.id = row?.id || 0
+  serverCmdForm.name = row?.name || ''
+  serverCmdForm.host = row?.host || ''
+  serverCmdForm.port = row?.port || 22
+  serverCmdForm.username = row?.username || ''
+  serverCmdForm.password = row?.password || ''
+  serverCmdForm.restartCmd = row?.restartCmd || ''
+  serverCmdForm.ddnsScript = row?.ddnsScript || ''
+  serverCmdDialogVisible.value = true
+}
+
+async function onSaveServerCmd() {
+  if (!serverCmdForm.name.trim()) { ElMessage.warning('请填写名称'); return }
+  if (!serverCmdForm.host.trim()) { ElMessage.warning('请填写主机地址'); return }
+  savingServerCmd.value = true
+  try {
+    await saveServerCommand({ ...serverCmdForm, name: serverCmdForm.name.trim(), host: serverCmdForm.host.trim() })
+    ElMessage.success('服务器配置已保存')
+    serverCmdDialogVisible.value = false
+    await loadServerCommands()
+  } catch (e) {
+    ElMessage.error('保存失败')
+  } finally {
+    savingServerCmd.value = false
+  }
+}
+
+async function onDeleteServerCmd(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除服务器「${row.name}」？`, '提示', { type: 'warning' })
+  } catch (e) {
+    return // 取消
+  }
+  try {
+    await deleteServerCommand(row.id)
+    ElMessage.success('已删除')
+    await loadServerCommands()
+  } catch (e) {
+    ElMessage.error('删除失败')
+  }
+}
+
 onMounted(async () => {
   fetchAccounts()
   servers.value = (await listServers()) || []
   loadMusicConfig()
   loadVideoConfig()
+  loadServerCommands()
   fetchQuarkStatus()
 })
 

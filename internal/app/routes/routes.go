@@ -74,6 +74,11 @@ func Register(r *gin.Engine, auth *service.AuthService, defaultDownloadDir strin
 			authed.GET("/bot/video/config", botCtrl.GetVideoConfig)
 			authed.POST("/bot/video/config", botCtrl.SaveVideoConfig)
 
+			// 服务器管理指令（服务器 名称 重启 / 服务器 名称 更新DDNS）
+			authed.GET("/bot/server-commands", botCtrl.ListServerCommands)
+			authed.POST("/bot/server-commands", botCtrl.SaveServerCommand)
+			authed.DELETE("/bot/server-commands/:id", botCtrl.DeleteServerCommand)
+
 			// 夸克网盘（音乐在线搜索下载依赖）
 			authed.GET("/bot/quark/status", botCtrl.QuarkStatus)
 			authed.POST("/bot/quark/cookie", botCtrl.QuarkSaveCookie)

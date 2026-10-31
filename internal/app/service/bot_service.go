@@ -66,10 +66,11 @@ func (m *qqMessenger) SendMedia(ctx context.Context, path, caption string) error
 
 // BotService 微信/QQ 机器人服务（一个系统用户可绑定多个账号）
 type BotService struct {
-	musicSvc  *MusicService
-	quarkSvc  *QuarkService
-	searchSvc *MusicSearchService
-	videoSvc  *VideoService
+	musicSvc     *MusicService
+	quarkSvc     *QuarkService
+	searchSvc    *MusicSearchService
+	videoSvc     *VideoService
+	serverCmdSvc *ServerCommandService
 
 	mu      sync.RWMutex
 	running map[int64]context.CancelFunc // bot_account.id → cancel
@@ -113,12 +114,13 @@ const (
 // NewBotService 创建机器人服务
 func NewBotService() *BotService {
 	return &BotService{
-		musicSvc:  NewMusicService(),
-		quarkSvc:  NewQuarkService(),
-		searchSvc: NewMusicSearchService(),
-		videoSvc:  NewVideoService(),
-		running:   make(map[int64]context.CancelFunc),
-		pending:   make(map[string]*PendingSelection),
+		musicSvc:     NewMusicService(),
+		quarkSvc:     NewQuarkService(),
+		searchSvc:    NewMusicSearchService(),
+		videoSvc:     NewVideoService(),
+		serverCmdSvc: NewServerCommandService(),
+		running:      make(map[int64]context.CancelFunc),
+		pending:      make(map[string]*PendingSelection),
 	}
 }
 
@@ -673,6 +675,10 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 	case strings.HasPrefix(text, "看电影 "):
 		keyword := strings.TrimSpace(strings.TrimPrefix(text, "看电影 "))
 		s.handleWatchMovie(ctx, accountID, userID, msger, chatKey, keyword)
+	case text == "服务器":
+		_ = msger.SendText(ctx, "格式：服务器 名称 重启 / 服务器 名称 更新DDNS")
+	case strings.HasPrefix(text, "服务器 "):
+		s.handleServerManage(ctx, userID, msger, text)
 	default:
 		// 纯数字回复且有待选列表 → 按列表类型处理
 		if n, err := strconv.Atoi(text); err == nil {
@@ -695,6 +701,56 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 		}
 		// 不认识的指令，不回复
 	}
+}
+
+// handleServerManage 处理「服务器 名称 重启 / 服务器 名称 更新DDNS」指令。
+// 只允许执行配置中已定义的重启命令与 DDNS 脚本，不接受任意命令。
+func (s *BotService) handleServerManage(ctx context.Context, userID int64, msger chatMessenger, text string) {
+	rest := strings.TrimSpace(strings.TrimPrefix(text, "服务器 "))
+	fields := strings.Fields(rest)
+	if len(fields) < 2 {
+		_ = msger.SendText(ctx, "格式：服务器 名称 重启 / 服务器 名称 更新DDNS")
+		return
+	}
+	name := fields[0]
+	action := strings.ToUpper(strings.ReplaceAll(strings.Join(fields[1:], " "), " ", ""))
+	switch action {
+	case "重启", "REBOOT", "RESTART":
+		action = "重启"
+	case "更新DDNS", "DDNS":
+		action = "更新DDNS"
+	default:
+		_ = msger.SendText(ctx, "不支持的操作「"+fields[1]+"」，可用：重启 / 更新DDNS")
+		return
+	}
+
+	util.Logger.Infof("机器人收到服务器指令 name=%s action=%s", name, action)
+	out, err := s.serverCmdSvc.Execute(userID, name, action)
+	if err != nil {
+		util.Logger.Warnf("服务器指令执行失败 name=%s action=%s: %v", name, action, err)
+		msg := "服务器「" + name + "」" + action + "失败：" + err.Error()
+		if strings.TrimSpace(out) != "" {
+			msg += "\n输出：\n" + truncateOutput(out)
+		}
+		_ = msger.SendText(ctx, msg)
+		return
+	}
+
+	msg := "服务器「" + name + "」" + action + "完成"
+	if strings.TrimSpace(out) != "" {
+		msg += "\n输出：\n" + truncateOutput(out)
+	}
+	_ = msger.SendText(ctx, msg)
+}
+
+// truncateOutput 截断过长的命令输出，避免消息体过大
+func truncateOutput(s string) string {
+	s = strings.TrimSpace(s)
+	const max = 800
+	if r := []rune(s); len(r) > max {
+		return string(r[:max]) + "\n...(输出已截断)"
+	}
+	return s
 }
 
 // handlePlayMusic 处理听音乐指令

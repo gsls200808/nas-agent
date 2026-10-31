@@ -60,6 +60,11 @@ export const saveMusicConfig = (data) => request.post('/bot/music/config', data)
 export const getVideoConfig = () => request.get('/bot/video/config')
 export const saveVideoConfig = (data) => request.post('/bot/video/config', data)
 
+// ---- 服务器管理指令（服务器 名称 重启 / 服务器 名称 更新DDNS） ----
+export const getServerCommands = () => request.get('/bot/server-commands')
+export const saveServerCommand = (data) => request.post('/bot/server-commands', data)
+export const deleteServerCommand = (id) => request.delete(`/bot/server-commands/${id}`)
+
 // ---- 夸克网盘（机器人音乐在线搜索依赖） ----
 export const getQuarkStatus = () => request.get('/bot/quark/status')
 export const saveQuarkCookie = (cookie) => request.post('/bot/quark/cookie', { cookie })

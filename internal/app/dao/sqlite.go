@@ -164,6 +164,20 @@ func migrate() error {
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_video_config_user ON video_config(user_id)`,
+		`CREATE TABLE IF NOT EXISTS server_command_config (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL DEFAULT 0,
+			name TEXT NOT NULL,
+			host TEXT NOT NULL DEFAULT '',
+			port INTEGER NOT NULL DEFAULT 22,
+			username TEXT NOT NULL DEFAULT '',
+			password TEXT NOT NULL DEFAULT '',
+			restart_cmd TEXT NOT NULL DEFAULT '',
+			ddns_script TEXT NOT NULL DEFAULT '',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_server_command_name ON server_command_config(user_id, name)`,
 	}
 	for _, s := range stmts {
 		if _, err := DB.Exec(s); err != nil {

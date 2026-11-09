@@ -24,6 +24,8 @@ import (
 	"nas-agent/internal/app/model"
 	"nas-agent/internal/app/protocol/ftp"
 	"nas-agent/internal/app/protocol/spec"
+	"nas-agent/internal/pkg/btdl"
+	"nas-agent/internal/pkg/ed2k"
 	"nas-agent/internal/pkg/quark"
 )
 
@@ -179,24 +181,48 @@ func (s *TransferService) save(t *model.TransferTask) {
 // TransferRequest 创建转存任务的入参
 type TransferRequest struct {
 	UserID         int64  // 发起任务的登录用户，用于记录该用户的近期使用目录（夸克分享转存需用其 cookie）
-	SourceURL      string // 下载地址（http/https/ftp/m3u8/夸克分享链接）
+	SourceURL      string // 下载地址（http/https/ftp/m3u8/磁力链接/夸克分享链接）；种子文件转存时为种子文件名
 	SubPath        string // 夸克分享内的子目录路径（留空 = 分享根目录）
 	TargetServerID int64  // 目标服务器
 	TargetDir      string // 目标服务器上的存储目录
 	LocalDir       string // 本地暂存目录，留空用默认值
 	TargetFileName string // 用户指定的目标文件名（留空用源文件名）
+	TorrentData    []byte // 上传的 .torrent 文件内容（仅种子文件转存时使用）
 }
 
 // Create 创建转存任务并异步执行
 func (s *TransferService) Create(req TransferRequest) (*model.TransferTask, error) {
 	sourceURL := strings.TrimSpace(req.SourceURL)
-	if sourceURL == "" {
+	hasTorrent := len(req.TorrentData) > 0
+	if sourceURL == "" && !hasTorrent {
 		return nil, fmt.Errorf("下载地址不能为空")
 	}
-	// 夸克分享链接（可带提取码文本）走滚动转存，其余按直链解析
+
+	// 夸克分享链接（可带提取码文本）走滚动转存；磁力链接、种子文件、ed2k 链接走内置下载器；其余按直链解析
 	quarkShare := isQuarkShareSource(sourceURL)
 	sourceType := "http"
-	if quarkShare {
+	switch {
+	case hasTorrent:
+		if req.TorrentData[0] != 'd' { // bencode 字典以 'd' 开头
+			return nil, fmt.Errorf("种子文件无效（不是 .torrent 文件）")
+		}
+		if sourceURL == "" {
+			sourceURL = "torrent:seed.torrent"
+		} else {
+			sourceURL = "torrent:" + sourceURL
+		}
+		sourceType = "torrent"
+	case strings.HasPrefix(strings.ToLower(sourceURL), "magnet:"):
+		if !strings.Contains(strings.ToLower(sourceURL), "xt=urn:btih") {
+			return nil, fmt.Errorf("磁力链接无效：缺少 btih 信息哈希")
+		}
+		sourceType = "magnet"
+	case strings.HasPrefix(strings.ToLower(sourceURL), "ed2k://"):
+		if _, err := ed2k.ParseFileLink(sourceURL); err != nil {
+			return nil, err
+		}
+		sourceType = "ed2k"
+	case quarkShare:
 		if _, _, err := quark.ParseShareText(sourceURL); err != nil {
 			return nil, err
 		}
@@ -204,7 +230,7 @@ func (s *TransferService) Create(req TransferRequest) (*model.TransferTask, erro
 			return nil, err
 		}
 		sourceType = "quark_share"
-	} else {
+	default:
 		u, err := parseSourceURL(sourceURL)
 		if err != nil {
 			return nil, err
@@ -241,8 +267,16 @@ func (s *TransferService) Create(req TransferRequest) (*model.TransferTask, erro
 		return nil, fmt.Errorf("本地暂存目录不可用: %v", err)
 	}
 
+	taskID := newTaskID()
+	// 种子文件转存：先把 .torrent 落到本地暂存目录，下载时由内置 BT 客户端读取
+	if hasTorrent {
+		if err := os.WriteFile(torrentFilePath(localDir, taskID), req.TorrentData, 0o644); err != nil {
+			return nil, fmt.Errorf("保存种子文件失败: %v", err)
+		}
+	}
+
 	task := &model.TransferTask{
-		ID:               newTaskID(),
+		ID:               taskID,
 		UserID:           req.UserID,
 		SourceURL:        sourceURL,
 		SourceType:       sourceType,
@@ -525,11 +559,15 @@ func (s *TransferService) ensure(t *model.TransferTask) {
 	s.prune()
 }
 
-// cleanLocal 清理任务在本地暂存目录中的文件（临时文件、m3u8 分片目录与合并产物）
+// cleanLocal 清理任务在本地暂存目录中的文件（临时文件、m3u8 分片目录与合并产物、BT/ed2k 下载目录与种子文件）
 func (s *TransferService) cleanLocal(t *model.TransferTask) {
 	if t.LocalDir != "" {
 		_ = os.RemoveAll(filepath.Join(t.LocalDir, t.ID+"_segs"))
 		_ = os.Remove(filepath.Join(t.LocalDir, t.ID+"_output.mp4"))
+		// BT / ed2k 下载目录与种子文件
+		_ = os.RemoveAll(btWorkDir(t.LocalDir, t.ID))
+		_ = os.Remove(torrentFilePath(t.LocalDir, t.ID))
+		_ = os.RemoveAll(ed2kWorkDir(t.LocalDir, t.ID))
 		// 夸克分享转存的单集暂存文件
 		if files, err := filepath.Glob(filepath.Join(t.LocalDir, t.ID+"_ep_*")); err == nil {
 			for _, f := range files {
@@ -710,7 +748,31 @@ func (s *TransferService) transfer(ctx context.Context, id string) error {
 	// （m3u8 的下载与合并写在同一个方法里，从合并步骤续跑时仍需执行，已下载的分片会被复用）
 	skipDownload := cur.ResumeStep == StepUpload
 
-	if cur.SourceType == "m3u8" {
+	if cur.SourceType == "magnet" || cur.SourceType == "torrent" || cur.SourceType == "ed2k" {
+		fileName = cur.TargetFileName
+		if skipDownload {
+			if fileName == "" {
+				return fmt.Errorf("该任务未记录文件名，无法从该步骤继续")
+			}
+			if size, err = checkLocalReady(cur.LocalPath); err != nil {
+				return err
+			}
+			localPath = cur.LocalPath
+		} else {
+			var name string
+			if cur.SourceType == "ed2k" {
+				localPath, size, name, err = s.downloadED2K(ctx, cur, id)
+			} else {
+				localPath, size, name, err = s.downloadBT(ctx, cur, id)
+			}
+			if err != nil {
+				return err
+			}
+			if fileName == "" {
+				fileName = name
+			}
+		}
+	} else if cur.SourceType == "m3u8" {
 		fileName = m3u8TargetFileName(cur)
 		if skipDownload {
 			if size, err = checkLocalReady(cur.LocalPath); err != nil {
@@ -799,10 +861,91 @@ func (s *TransferService) transfer(ctx context.Context, id string) error {
 	_ = dstCli.Close()
 
 	// 转存成功，清理本地暂存文件（失败时保留，便于排查）
-	if err := os.Remove(localPath); err != nil {
+	if cur.SourceType == "magnet" || cur.SourceType == "torrent" {
+		// BT 下载目录里可能还有种子的其它文件，整体清理；种子文件本身也不再需要
+		if err := os.RemoveAll(btWorkDir(cur.LocalDir, id)); err != nil {
+			util.Logger.Warnf("转存任务 %s 已完成，但清理 BT 下载目录失败: %v", id, err)
+		}
+		_ = os.Remove(torrentFilePath(cur.LocalDir, id))
+	} else if cur.SourceType == "ed2k" {
+		if err := os.RemoveAll(ed2kWorkDir(cur.LocalDir, id)); err != nil {
+			util.Logger.Warnf("转存任务 %s 已完成，但清理 ed2k 下载目录失败: %v", id, err)
+		}
+	} else if err := os.Remove(localPath); err != nil {
 		util.Logger.Warnf("转存任务 %s 已完成，但清理本地暂存文件失败: %v", id, err)
 	}
 	return nil
+}
+
+// btWorkDir BT 下载的工作目录（同任务的多次重试复用它，已下载的数据会被校验后继续使用）
+func btWorkDir(localDir, id string) string {
+	return filepath.Join(localDir, id+"_bt")
+}
+
+// ed2kWorkDir ed2k 下载的工作目录（.part 文件与分块位图都放在这里，重试时续传）
+func ed2kWorkDir(localDir, id string) string {
+	return filepath.Join(localDir, id+"_ed2k")
+}
+
+// torrentFilePath 种子文件转存时 .torrent 在本地暂存目录中的路径
+func torrentFilePath(localDir, id string) string {
+	return filepath.Join(localDir, id+".torrent")
+}
+
+// downloadBT 用内置 BT 客户端下载磁力链接或种子文件，返回选中的待转存文件。
+// 下载进度计入总进度的前 50%（与直链下载一致），失败时保留已下载的数据供重试续跑。
+func (s *TransferService) downloadBT(ctx context.Context, cur *model.TransferTask, id string) (localPath string, size int64, fileName string, err error) {
+	source := cur.SourceURL
+	if cur.SourceType == "torrent" {
+		source = torrentFilePath(cur.LocalDir, id)
+	}
+	workDir := btWorkDir(cur.LocalDir, id)
+
+	res, err := btdl.Download(ctx, source, workDir, func(done, total int64) {
+		s.mutate(id, func(t *model.TransferTask) {
+			t.Downloaded = done
+			if total > 0 {
+				t.Size = total
+				p := int(done * 50 / total)
+				if p > 50 {
+					p = 50
+				}
+				if p > t.Progress {
+					t.Progress = p
+				}
+			}
+		})
+	})
+	if err != nil {
+		return "", 0, "", fmt.Errorf("BT 下载失败: %v", err)
+	}
+	return res.Path, res.Size, res.Name, nil
+}
+
+// downloadED2K 用内置 eD2k 客户端下载 ed2k 文件，返回下载好的文件。
+// 下载进度计入总进度的前 50%，失败时保留 .part 与位图文件供重试续传。
+func (s *TransferService) downloadED2K(ctx context.Context, cur *model.TransferTask, id string) (localPath string, size int64, fileName string, err error) {
+	workDir := ed2kWorkDir(cur.LocalDir, id)
+
+	res, err := ed2k.Download(ctx, cur.SourceURL, workDir, func(done, total int64) {
+		s.mutate(id, func(t *model.TransferTask) {
+			t.Downloaded = done
+			if total > 0 {
+				t.Size = total
+				p := int(done * 50 / total)
+				if p > 50 {
+					p = 50
+				}
+				if p > t.Progress {
+					t.Progress = p
+				}
+			}
+		})
+	})
+	if err != nil {
+		return "", 0, "", fmt.Errorf("ed2k 下载失败: %v", err)
+	}
+	return res.Path, res.Size, res.Name, nil
 }
 
 // downloadToLocal 将下载流写入本地暂存文件；resumeFrom > 0 时追加写入（断点续传）；

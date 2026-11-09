@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/base64"
 	"strconv"
 	"strings"
 
@@ -22,18 +23,23 @@ func NewTransferController(svc *service.TransferService) *TransferController {
 }
 
 type transferReq struct {
-	SourceURL      string `json:"sourceUrl"`      // 下载地址（http/https/ftp/m3u8/夸克分享链接）
+	SourceURL      string `json:"sourceUrl"`      // 下载地址（http/https/ftp/m3u8/磁力链接/夸克分享链接）
 	SubPath        string `json:"subPath"`        // 夸克分享内的子目录路径（留空 = 分享根目录）
 	TargetServerID int64  `json:"targetServerId"` // 目标服务器
 	TargetDir      string `json:"targetDir"`      // 目标存储目录
 	LocalDir       string `json:"localDir"`       // 本地暂存目录，留空用默认临时目录
 	TargetFileName string `json:"targetFileName"` // 用户指定的目标文件名（留空用源文件名）
+	TorrentName    string `json:"torrentName"`    // 上传的种子文件名（仅种子文件转存）
+	TorrentData    string `json:"torrentData"`    // 种子文件内容（base64，仅种子文件转存）
 }
+
+// maxTorrentSize 种子文件大小上限（正常种子几 KB 到几百 KB）
+const maxTorrentSize = 4 << 20
 
 // Create POST /api/transfer-tasks
 func (t *TransferController) Create(c *gin.Context) {
 	var req transferReq
-	if err := c.ShouldBindJSON(&req); err != nil || req.SourceURL == "" {
+	if err := c.ShouldBindJSON(&req); err != nil || (req.SourceURL == "" && req.TorrentData == "") {
 		rsp.Fail(c, "参数错误")
 		return
 	}
@@ -41,14 +47,33 @@ func (t *TransferController) Create(c *gin.Context) {
 		rsp.Fail(c, "请选择目标服务器")
 		return
 	}
+	var torrentData []byte
+	if req.TorrentData != "" {
+		data, err := base64.StdEncoding.DecodeString(req.TorrentData)
+		if err != nil {
+			rsp.Fail(c, "种子文件解析失败")
+			return
+		}
+		if len(data) > maxTorrentSize {
+			rsp.Fail(c, "种子文件过大")
+			return
+		}
+		torrentData = data
+	}
+	sourceURL := req.SourceURL
+	if torrentData != nil {
+		// 种子文件转存没有下载地址，用种子文件名作为任务标识
+		sourceURL = strings.TrimSpace(req.TorrentName)
+	}
 	task, err := t.svc.Create(service.TransferRequest{
 		UserID:         middleware.CurrentUserID(c),
-		SourceURL:      req.SourceURL,
+		SourceURL:      sourceURL,
 		SubPath:        req.SubPath,
 		TargetServerID: req.TargetServerID,
 		TargetDir:      req.TargetDir,
 		LocalDir:       req.LocalDir,
 		TargetFileName: req.TargetFileName,
+		TorrentData:    torrentData,
 	})
 	if err != nil {
 		rsp.Fail(c, err.Error())

@@ -1,6 +1,7 @@
 # 编译产物
 *.exe
 /nas-agent
+/nas-agent-linux-amd64
 
 # 运行时数据（SQLite 数据库、下载暂存等）
 /data/

@@ -30,6 +30,13 @@ const (
 	m3u8UploadWeight   = 45
 )
 
+// 广告识别阈值（无 ppvod 标记时的「中间短分组」启发式）：
+// 插入的广告块通常只有十几秒，正片分段则长达数分钟。
+const (
+	m3u8AdGroupMaxDurSec = 60.0 // 广告分组时长上限（秒）
+	m3u8AdGroupMaxRatio  = 0.1  // 广告分组占整集时长比例上限
+)
+
 // isM3U8URL 判断 URL 是否指向 m3u8 资源
 func isM3U8URL(u *url.URL) bool {
 	p := strings.ToLower(u.Path)
@@ -56,8 +63,9 @@ func m3u8TargetFileName(t *model.TransferTask) string {
 // m3u8Segment 单个分片
 type m3u8Segment struct {
 	url   string
-	ad    bool // 广告分片：下载时跳过
-	group int  // 以 EXT-X-DISCONTINUITY 分隔的分组号（启发式判广告用）
+	ad    bool    // 广告分片：下载时跳过
+	group int     // 以 EXT-X-DISCONTINUITY 分隔的分组号（启发式判广告用）
+	dur   float64 // EXTINF 时长（秒）
 }
 
 // m3u8Info 解析 m3u8 后的完整信息
@@ -197,7 +205,7 @@ func fetchM3U8Playlist(ctx context.Context, rawURL string) (*m3u8Info, error) {
 
 // parseM3U8Content 解析 m3u8 内容，返回分片列表和（如果是 master）子播放列表 URL
 // 广告识别：优先认 ppvod 注入标记（# ppvod-ad-injected v1 ... #EXT-X-DISCONTINUITY 包裹的广告块）；
-// 无标记但存在 DISCONTINUITY 时按「分片目录多数派」启发式判定。判定不了就全部保留（宁可不剪）。
+// 无标记时先按「分片目录多数派」，再按「中间短分组」启发式判定。判定不了就全部保留（宁可不剪）。
 func parseM3U8Content(content string, baseURL *url.URL) (*m3u8Info, string, error) {
 	info := &m3u8Info{mediaSeq: 0}
 	scanner := bufio.NewScanner(strings.NewReader(content))
@@ -206,6 +214,7 @@ func parseM3U8Content(content string, baseURL *url.URL) (*m3u8Info, string, erro
 	var inAd bool          // ppvod 广告块内
 	var adSegsInBlock int  // 当前广告块已标记的分片数
 	var group int          // DISCONTINUITY 分组号
+	var pendingDur float64 // 最近一条 EXTINF 的时长，供紧随其后的分片使用
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -220,6 +229,14 @@ func parseM3U8Content(content string, baseURL *url.URL) (*m3u8Info, string, erro
 			// 取第一个 variant stream
 			resolved := resolveURL(line, baseURL)
 			return nil, resolved, nil
+		}
+		// EXTINF 时长（形如 #EXTINF:4.000000,）
+		if strings.HasPrefix(line, "#EXTINF:") {
+			v := strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ",")
+			if d, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				pendingDur = d
+			}
+			continue
 		}
 		// ppvod 广告注入标记：# ppvod-ad-injected v1 → DISCONTINUITY → 广告分片... → DISCONTINUITY
 		if strings.Contains(line, "ppvod-ad-injected") {
@@ -251,7 +268,8 @@ func parseM3U8Content(content string, baseURL *url.URL) (*m3u8Info, string, erro
 		}
 		// 普通分片 URL
 		resolved := resolveURL(line, baseURL)
-		seg := m3u8Segment{url: resolved, ad: inAd, group: group}
+		seg := m3u8Segment{url: resolved, ad: inAd, group: group, dur: pendingDur}
+		pendingDur = 0
 		if inAd {
 			adSegsInBlock++
 			info.adsRemoved++
@@ -261,9 +279,12 @@ func parseM3U8Content(content string, baseURL *url.URL) (*m3u8Info, string, erro
 	if err := scanner.Err(); err != nil {
 		return nil, "", fmt.Errorf("解析 m3u8 内容失败: %v", err)
 	}
-	// ppvod 标记未命中时，用目录多数派启发式补一刀
+	// ppvod 标记未命中时，先用目录多数派、再用「中间短分组」启发式补一刀
 	if info.adsRemoved == 0 {
 		filterAdsByHeuristic(info)
+	}
+	if info.adsRemoved == 0 {
+		filterAdsByShortGroups(info)
 	}
 	return info, "", nil
 }
@@ -304,6 +325,52 @@ func filterAdsByHeuristic(info *m3u8Info) {
 			info.adsRemoved++
 		}
 	}
+}
+
+// filterAdsByShortGroups 对没有 ppvod 标记、分片又全在同一目录的播放列表：
+// 广告通常被一对 EXT-X-DISCONTINUITY 包裹成独立分组，时长只有十几秒，
+// 而正片分组长达数分钟。因此把「夹在中间 + 时长短 + 占比小」的分组判定为广告块。
+// 首尾分组不参与判定：片头（起始 DISCONTINUITY 之前）与片尾本来就可能很短。
+func filterAdsByShortGroups(info *m3u8Info) {
+	if len(info.segments) == 0 {
+		return
+	}
+	type segGroup struct {
+		start, end int
+		dur        float64
+	}
+	byGroup := make(map[int]*segGroup)
+	var order []int
+	var total float64
+	for i, seg := range info.segments {
+		g := byGroup[seg.group]
+		if g == nil {
+			g = &segGroup{start: i}
+			byGroup[seg.group] = g
+			order = append(order, seg.group)
+		}
+		g.end = i
+		g.dur += seg.dur
+		total += seg.dur
+	}
+	// 至少要有三个分组才存在「中间分组」；总时长为 0 说明没有 EXTINF，无法判定
+	if len(order) < 3 || total <= 0 {
+		return
+	}
+	removed := 0
+	for i := 1; i < len(order)-1; i++ {
+		g := byGroup[order[i]]
+		if g.dur <= 0 || g.dur > m3u8AdGroupMaxDurSec || g.dur/total > m3u8AdGroupMaxRatio {
+			continue
+		}
+		for j := g.start; j <= g.end; j++ {
+			if !info.segments[j].ad {
+				info.segments[j].ad = true
+				removed++
+			}
+		}
+	}
+	info.adsRemoved += removed
 }
 
 // segmentDir 取分片 URL 的目录部分作为分组键

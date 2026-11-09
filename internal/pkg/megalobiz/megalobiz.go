@@ -11,12 +11,28 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const baseURL = "https://api.megalobiz.com"
 
 var httpCli = &http.Client{Timeout: 15 * time.Second}
+
+// 匿名额度 30 次/分钟：所有请求全局限速，间隔 ≥2.1s，避免触发 429
+var (
+	rateMu   sync.Mutex
+	lastCall time.Time
+)
+
+func throttle() {
+	rateMu.Lock()
+	defer rateMu.Unlock()
+	if d := time.Since(lastCall); d < 2100*time.Millisecond {
+		time.Sleep(2100*time.Millisecond - d)
+	}
+	lastCall = time.Now()
+}
 
 // notFound 未匹配到歌词的哨兵错误
 var errNotFound = fmt.Errorf("not found")
@@ -96,6 +112,7 @@ func pickBest(results []Result, title, artist string, duration int) *Result {
 
 // fetchLRC 按 ID 取 LRC 原文（text/plain）
 func fetchLRC(id int64) (string, error) {
+	throttle()
 	resp, err := httpCli.Get(baseURL + "/api/public/v1/lrc/" + strconv.FormatInt(id, 10) + "?format=lrc")
 	if err != nil {
 		return "", err
@@ -120,6 +137,7 @@ func fetchLRC(id int64) (string, error) {
 
 // getJSON 发起 GET 并解析 JSON
 func getJSON(path string, out any) error {
+	throttle()
 	req, err := http.NewRequest("GET", baseURL+path, nil)
 	if err != nil {
 		return err

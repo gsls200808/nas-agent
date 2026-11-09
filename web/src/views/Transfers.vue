@@ -4,7 +4,7 @@
       <el-button type="primary" @click="openCreate">新建转存任务</el-button>
       <el-button @click="refresh" :loading="loading">刷新</el-button>
       <span style="color:#909399;font-size:12px">
-        支持 HTTP / FTP 直链、m3u8 流媒体（下载全部分片合并为 MP4），以及夸克网盘分享链接逐集滚动转存
+        支持 HTTP / FTP 直链、m3u8 流媒体（下载全部分片合并为 MP4）、磁力链接与 .torrent 种子文件、ed2k 链接，以及夸克网盘分享链接逐集滚动转存
       </span>
     </div>
 
@@ -17,16 +17,17 @@
     <el-table :data="filteredTasks" v-loading="loading" stripe :empty-text="emptyText">
       <el-table-column label="类型" width="90">
         <template #default="{ row }">
-          <el-tag size="small" :type="row.sourceType === 'm3u8' ? 'warning' : (row.sourceType === 'quark_share' ? 'success' : 'info')">
-            {{ row.sourceType === 'quark_share' ? '夸克分享' : (row.sourceType || 'http') }}
-          </el-tag>
+          <el-tag size="small" :type="typeTag(row.sourceType)">{{ typeText(row.sourceType) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="文件" min-width="160" show-overflow-tooltip>
         <template #default="{ row }">{{ row.fileName || baseName(row.sourceUrl) }}</template>
       </el-table-column>
       <el-table-column label="下载地址" min-width="240" show-overflow-tooltip>
-        <template #default="{ row }"><a :href="row.sourceUrl" target="_blank">{{ row.sourceUrl }}</a></template>
+        <template #default="{ row }">
+          <span v-if="row.sourceType === 'torrent'">{{ row.sourceUrl }}</span>
+          <a v-else :href="row.sourceUrl" target="_blank">{{ row.sourceUrl }}</a>
+        </template>
       </el-table-column>
       <el-table-column label="转存到" min-width="220" show-overflow-tooltip>
         <template #default="{ row }">{{ row.targetServerName }}：{{ row.targetPath || row.targetDir }}</template>
@@ -79,7 +80,16 @@
       <el-form label-width="100px">
         <el-form-item label="下载地址">
           <el-input v-model="form.sourceUrl" type="textarea" :rows="2"
-                    placeholder="支持 http / https / ftp 直链、m3u8 地址，以及夸克网盘分享链接（可带提取码），如 https://pan.quark.cn/s/xxxx" />
+                    placeholder="支持 http / https / ftp 直链、m3u8 地址、磁力链接（magnet:?xt=urn:btih:...）、ed2k 文件链接（ed2k://|file|...），以及夸克网盘分享链接（可带提取码）" />
+        </el-form-item>
+        <el-form-item label="种子文件">
+          <div style="display:flex;gap:8px;align-items:center;width:100%">
+            <input ref="torrentInput" type="file" accept=".torrent" style="display:none" @change="onTorrentPick" />
+            <el-button @click="torrentInput.click()">选择 .torrent</el-button>
+            <span v-if="torrentFile" style="font-size:12px;color:#409eff">{{ torrentFile.name }}</span>
+            <el-button v-if="torrentFile" link type="danger" @click="clearTorrent">移除</el-button>
+            <span v-else style="font-size:12px;color:#909399">也可直接选择本地种子文件（与磁力链接二选一）</span>
+          </div>
         </el-form-item>
         <el-form-item v-if="isQuarkShare" label="分享子目录">
           <div style="width:100%">
@@ -130,8 +140,8 @@
           </div>
         </el-form-item>
         <el-form-item v-if="!isQuarkShare" label="目标文件名">
-          <el-input v-model="form.targetFileName" placeholder="留空使用源文件名；m3u8 自动加 .mp4 后缀">
-            <template #append>
+          <el-input v-model="form.targetFileName" placeholder="留空使用源文件名；m3u8 自动加 .mp4 后缀，BT 取种子里最大的视频文件">
+            <template v-if="isM3u8Source" #append>
               <span style="font-size:12px;color:#909399">.mp4</span>
             </template>
           </el-input>
@@ -142,6 +152,8 @@
         <el-form-item label="">
           <span style="color:#909399;font-size:12px">
             直链/m3u8：下载到本地暂存目录（m3u8 会下载全部分片并合并为 MP4）→ 转存到目标存储目录；成功后自动删除本地暂存文件，失败时保留。<br>
+            磁力链接/种子文件：用内置 BT 下载器下载到本地暂存目录，多文件种子取其中最大的视频文件转存；失败重试会复用已下载的数据。<br>
+            ed2k 链接：用内置 eD2k 客户端通过服务器 / Kad 找源下载，按 180KB 分块传输；失败重试会保留 .part 与位图续传。<br>
             夸克分享：先展开并选择子目录（不选 = 分享根目录），按文件名排序列出全部视频，逐集「转存到网盘 → 下载 → 转存到目标服务器 → 删除网盘副本」，网盘只占一集空间
           </span>
         </el-form-item>
@@ -184,6 +196,46 @@ const emptyText = computed(() => (
 const createVisible = ref(false)
 const submitting = ref(false)
 const form = ref({ sourceUrl: '', subPath: '', targetServerId: null, targetDir: '/', localDir: '', targetFileName: '' })
+const torrentInput = ref(null)
+const torrentFile = ref(null)
+
+// m3u8 源：目标文件名会自动补 .mp4 后缀
+const isM3u8Source = computed(() => !torrentFile.value && (form.value.sourceUrl || '').toLowerCase().includes('.m3u8'))
+
+function onTorrentPick(e) {
+  const f = e.target.files && e.target.files[0]
+  if (!f) return
+  if (!f.name.toLowerCase().endsWith('.torrent')) {
+    ElMessage.warning('请选择 .torrent 种子文件')
+    e.target.value = ''
+    return
+  }
+  torrentFile.value = f
+}
+
+function clearTorrent() {
+  torrentFile.value = null
+  if (torrentInput.value) torrentInput.value.value = ''
+}
+
+// 读取本地文件为 base64（去掉 dataURL 前缀）
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+}
+
+// 任务类型标签：磁力/种子/ed2k 走内置下载器
+function typeText(type) {
+  return { quark_share: '夸克分享', magnet: '磁力链接', torrent: '种子文件', ed2k: 'eD2k' }[type] || (type || 'http')
+}
+
+function typeTag(type) {
+  return { m3u8: 'warning', quark_share: 'success', magnet: 'danger', torrent: 'danger', ed2k: 'danger' }[type] || 'info'
+}
 
 // 夸克分享链接：显示子目录选择，并按逐集滚动转存处理
 const isQuarkShare = computed(() => {
@@ -361,6 +413,8 @@ function pathToCascaderValue(p) {
 
 function openCreate() {
   form.value = { sourceUrl: '', subPath: '', targetServerId: servers.value[0]?.id || null, targetDir: '/', localDir: '', targetFileName: '' }
+  torrentFile.value = null
+  if (torrentInput.value) torrentInput.value.value = ''
   cascaderValue.value = []
   cascaderKey.value++
   shareCascaderValue.value = []
@@ -373,8 +427,8 @@ function openCreate() {
 
 async function submit() {
   const sourceUrl = form.value.sourceUrl.trim()
-  if (!sourceUrl) {
-    ElMessage.warning('请填写下载地址')
+  if (!sourceUrl && !torrentFile.value) {
+    ElMessage.warning('请填写下载地址或选择种子文件')
     return
   }
   if (!form.value.targetServerId) {
@@ -383,14 +437,19 @@ async function submit() {
   }
   submitting.value = true
   try {
-    await createTransfer({
-      sourceUrl,
+    const payload = {
+      sourceUrl: torrentFile.value ? '' : sourceUrl,
       subPath: isQuarkShare.value ? form.value.subPath.trim() : '',
       targetServerId: form.value.targetServerId,
       targetDir: form.value.targetDir || '/',
       localDir: form.value.localDir.trim(),
       targetFileName: isQuarkShare.value ? '' : form.value.targetFileName.trim()
-    })
+    }
+    if (torrentFile.value) {
+      payload.torrentName = torrentFile.value.name
+      payload.torrentData = await readFileBase64(torrentFile.value)
+    }
+    await createTransfer(payload)
     createVisible.value = false
     ElMessage.success('转存任务已创建')
     startPolling()

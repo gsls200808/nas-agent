@@ -11,8 +11,12 @@ import (
 	"nas-agent/internal/app/common/util"
 	"nas-agent/internal/app/protocol/spec"
 	"nas-agent/internal/pkg/audiodur"
+	"nas-agent/internal/pkg/kugou"
 	"nas-agent/internal/pkg/lrclib"
 	"nas-agent/internal/pkg/megalobiz"
+	"nas-agent/internal/pkg/netease"
+	"nas-agent/internal/pkg/qqmusic"
+	"nas-agent/internal/pkg/zhconv"
 )
 
 // LyricsService 歌词匹配服务：按「歌名 + 歌手 + 时长」从 LRCLIB 匹配并保存 .lrc
@@ -146,7 +150,8 @@ func (s *LyricsService) matchOne(cli spec.Client, song *SongInfo, lrcPath string
 		return
 	}
 
-	// 3. 保存 .lrc 到歌曲同目录同名文件
+	// 3. 保存 .lrc 到歌曲同目录同名文件（繁体统一转简体）
+	content = zhconv.T2S(content)
 	if !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
@@ -161,54 +166,148 @@ func (s *LyricsService) matchOne(cli spec.Client, song *SongInfo, lrcPath string
 	util.Logger.Infof("歌词匹配成功: %s -> %s（%s，时长 %ds）", song.Path, lrcPath, source, duration)
 }
 
-// lrcTimeTag 匹配 LRC 时间轴标签 [mm:ss.xx]，用于判断 Megalobiz 返回的是否为同步歌词
-var lrcTimeTag = regexp.MustCompile(`\[\d{2}:\d{2}\.\d{2}\]`)
+// lrcTimeTag 匹配 LRC 时间轴标签 [mm:ss] 或 [mm:ss.xx]，无时间轴的歌词不接受
+var lrcTimeTag = regexp.MustCompile(`\[\d{2}:\d{2}(\.\d+)?\]`)
 
-// fetchLyrics 按优先级从多个歌词源获取歌词：
-// LRCLIB（/api/get 精确 ±2s → /api/search 模糊挑 ±2s）→ Megalobiz（±2s → 不限时长）。
+// fetchLyrics 先按「歌名 + 歌手」查询；未命中且解析出了歌手时，
+// 交换顺序再查一次——兼容「歌手 - 歌名」命名的文件
+//（parseTitleArtist 固定把分隔符前段当作歌名，歌手开头的文件会解析反）。
+// 注意：即使第一遍因 LRCLIB 5xx 返回了错误也要交换重试，
+// 否则歌手开头的文件在 LRCLIB 过载期间永远没有第二次机会。
+func fetchLyrics(title, artist string, duration int) (string, bool, string, error) {
+	content, synced, source, err := fetchWithOrder(title, artist, duration)
+	if content != "" || artist == "" {
+		return content, synced, source, err
+	}
+	c2, s2, src2, err2 := fetchWithOrder(artist, title, duration)
+	if c2 != "" {
+		util.Logger.Infof("歌词匹配：交换歌名/歌手后命中（%s - %s）", artist, title)
+		return c2, s2, src2, nil
+	}
+	// 第二遍是「歌手 - 歌名」的正确顺序，其错误信息更有参考价值
+	if err2 != nil {
+		err = err2
+	}
+	return "", false, "", err
+}
+
+// fetchWithOrder 按给定歌名/歌手顺序从多个歌词源获取歌词：
+// LRCLIB → 网易云 → QQ音乐 → 酷狗 → Megalobiz，均按 ±5s 规则筛选版本。
 // 返回歌词内容、是否同步歌词、来源名；
-// 所有源都未匹配时 err 为 nil 且 content 为空；存在真实错误（网络/5xx）时返回该错误。
-func fetchLyrics(title, artist string, duration int) (content string, synced bool, source string, err error) {
-	var realErr error
+// 所有源都未匹配时 err 为 nil 且 content 为空；存在真实错误（网络/5xx/风控）时
+// 返回汇总了每个源状态（含"未收录"）的错误。
+func fetchWithOrder(title, artist string, duration int) (content string, synced bool, source string, err error) {
+	var notes []string
+	hasErr := false
+	note := func(src, status string) {
+		notes = append(notes, src+" "+status)
+	}
 
-	// 1. LRCLIB：/api/get 可能暂时过载（5xx），任何失败都继续降级
+	// 1. LRCLIB：仅在 404（未收录）时继续尝试其他端点；
+	// 5xx/网络错误说明服务过载，连锁调用 4 个端点只会加剧过载且拖慢降级，
+	// 此时直接跳到下一个歌词源（getJSON 内部已对 5xx 重试过一次）
 	track, lerr := lrclib.Get(title, artist, duration)
-	if lerr != nil && duration > 0 {
+	if lrclib.IsNotFound(lerr) && duration > 0 {
 		track, lerr = lrclib.Get(title, artist, 0)
 	}
-	if lerr != nil {
+	if lrclib.IsNotFound(lerr) {
 		track, lerr = lrclib.Search(title, artist, duration)
 	}
-	if lerr != nil && duration > 0 {
+	if lrclib.IsNotFound(lerr) && duration > 0 {
 		track, lerr = lrclib.Search(title, artist, 0)
 	}
 	if lerr == nil {
+		// 只接受带时间轴的同步歌词；纯文本歌词不接受，继续降级到下一源
 		if track.SyncedLyrics != "" {
 			return track.SyncedLyrics, true, "LRCLIB", nil
 		}
-		if track.PlainLyrics != "" {
-			return track.PlainLyrics, false, "LRCLIB", nil
-		}
-		// 纯音乐等无歌词条目，继续尝试其他源
-	} else if !lrclib.IsNotFound(lerr) {
-		realErr = lerr
+		note("LRCLIB", "无时间轴")
+	} else if lrclib.IsNotFound(lerr) {
+		note("LRCLIB", "未收录")
+	} else {
+		hasErr = true
+		note("LRCLIB", briefErr(lerr))
 	}
 
-	// 2. Megalobiz 兜底：同样 ±2s 规则，标题严格一致（其搜索为模糊匹配）
+	// 2. 网易云：中文曲库覆盖最好
+	lrc, nerr := netease.Find(title, artist, duration)
+	if nerr == nil {
+		if lrcTimeTag.MatchString(lrc) {
+			return lrc, true, "网易云", nil
+		}
+		note("网易云", "无时间轴")
+	} else if netease.IsNotFound(nerr) {
+		note("网易云", "未收录")
+	} else {
+		hasErr = true
+		note("网易云", briefErr(nerr))
+	}
+
+	// 3. QQ 音乐：周杰伦等独家版权歌曲只在腾讯系（网易云/酷狗均搜不到）
+	lrc, qerr := qqmusic.Find(title, artist, duration)
+	if qerr == nil {
+		if lrcTimeTag.MatchString(lrc) {
+			return lrc, true, "QQ音乐", nil
+		}
+		note("QQ音乐", "无时间轴")
+	} else if qqmusic.IsNotFound(qerr) {
+		note("QQ音乐", "未收录")
+	} else {
+		hasErr = true
+		note("QQ音乐", briefErr(qerr))
+	}
+
+	// 4. 酷狗：同为中文曲库，候选自带时长
+	lrc, kerr := kugou.Find(title, artist, duration)
+	if kerr == nil {
+		if lrcTimeTag.MatchString(lrc) {
+			return lrc, true, "酷狗", nil
+		}
+		note("酷狗", "无时间轴")
+	} else if kugou.IsNotFound(kerr) {
+		note("酷狗", "未收录")
+	} else {
+		hasErr = true
+		note("酷狗", briefErr(kerr))
+	}
+
+	// 5. Megalobiz 兜底（海外站点，有 30 次/分钟限流，放最后）
 	lrc, merr := megalobiz.Find(title, artist, duration)
 	if merr != nil && duration > 0 {
 		lrc, merr = megalobiz.Find(title, artist, 0)
 	}
 	if merr == nil {
-		return lrc, lrcTimeTag.MatchString(lrc), "Megalobiz", nil
+		if lrcTimeTag.MatchString(lrc) {
+			return lrc, true, "Megalobiz", nil
+		}
+		note("Megalobiz", "无时间轴")
+	} else if megalobiz.IsNotFound(merr) {
+		note("Megalobiz", "未收录")
+	} else {
+		hasErr = true
+		note("Megalobiz", briefErr(merr))
 	}
-	if !megalobiz.IsNotFound(merr) {
-		realErr = merr
-	}
-	if realErr != nil {
-		return "", false, "", realErr
+
+	if hasErr {
+		return "", false, "", fmt.Errorf("所有歌词源均未命中（%s）", strings.Join(notes, "；"))
 	}
 	return "", false, "", nil
+}
+
+// briefErr 取错误摘要用于展示：去掉响应体 JSON 并限制长度
+func briefErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if i := strings.IndexByte(s, '{'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 80 {
+		s = string(r[:80]) + "…"
+	}
+	return s
 }
 
 // scanDir 递归扫描目录，返回全部歌曲及已有 .lrc 路径集合（小写）

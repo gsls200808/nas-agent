@@ -710,7 +710,7 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 	}
 }
 
-// handleMatchLyrics 处理「匹配歌词」指令：批量为音乐目录歌曲匹配 .lrc 歌词（LRCLIB，按时长±2s 匹配）。
+// handleMatchLyrics 处理「匹配歌词」指令：批量为音乐目录歌曲匹配 .lrc 歌词（LRCLIB，按时长±5s 匹配）。
 // 批量任务可能耗时较长，先回复开始提示，任务在后台执行，完成后发送结果。
 func (s *BotService) handleMatchLyrics(ctx context.Context, userID int64, msger chatMessenger, keyword string) {
 	scope := "全部歌曲"
@@ -994,13 +994,14 @@ func (s *BotService) tryOnlineSearch(ctx context.Context, accountID, userID int6
 		fmt.Fprintf(&sb, "%d %s - %s（%s）\n", n, it.Title, it.Artist, quality)
 	}
 
-	// 来源二：歌曲宝（编号固定从 11 开始，最多 10 条）
+	// 来源二：歌曲宝（编号紧接全盘搜结果，避免出现编号断层）
+	base := len(songs)
 	gqItems, gerr := s.searchSvc.GequbaoSearch(keyword, 10)
 	if gerr != nil {
 		util.Logger.Errorf("歌曲宝搜索失败: %v", gerr)
 	}
 	for i, g := range gqItems {
-		n := 11 + i
+		n := base + 1 + i
 		title, artist := splitSongTitle(g.Title)
 		songs = append(songs, PendingSong{
 			Index: n, Title: title, Artist: artist, Quality: "歌曲宝", SearchID: g.ID, Source: "gequbao",
@@ -1027,12 +1028,27 @@ func splitSongTitle(s string) (title, artist string) {
 
 // handlePickSong 处理序号选择：解析网盘分享链接 → 转存下载 → 发送 → 上传音乐目录
 func (s *BotService) handlePickSong(ctx context.Context, accountID, userID int64, msger chatMessenger, chatKey string, n int) {
-	sel := s.takePending(accountID, chatKey)
-	if sel == nil || n < 1 || n > len(sel.Songs) {
+	sel := s.getPending(accountID, chatKey)
+	if sel == nil {
 		_ = msger.SendText(ctx, "序号无效，请重新发送「听音乐 歌名」搜索")
 		return
 	}
-	song := sel.Songs[n-1]
+	// 按列表里记录的显示编号查找，不能按下标 n-1 取：两个来源的编号是
+	// 连续分配的，但来源条数不固定，下标与编号并不等价
+	idx := -1
+	for i := range sel.Songs {
+		if sel.Songs[i].Index == n {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		// 序号无效时不消费菜单，用户可直接回复列表中的正确序号
+		_ = msger.SendText(ctx, "序号无效，请回复列表中的序号（或重新发送「听音乐 歌名」搜索）")
+		return
+	}
+	s.takePending(accountID, chatKey)
+	song := sel.Songs[idx]
 	caption := song.Title
 	if song.Artist != "" {
 		caption = song.Title + " - " + song.Artist

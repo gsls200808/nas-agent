@@ -5,11 +5,13 @@ package lrclib
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -50,8 +52,10 @@ func Get(track, artist string, duration int) (*Track, error) {
 	return &t, nil
 }
 
-// Search 模糊搜索（/api/search），在结果中挑时长最接近（±2s 内）且有歌词的一首。
-// duration <= 0 时不按时长过滤，直接取第一首带歌词的。
+// Search 模糊搜索（/api/search），在结果中挑歌名一致（不区分大小写）且
+// 时长最接近（±5s 内）的一首；duration <= 0 时不按时长过滤。
+// 歌名不一致的结果一律跳过：模糊搜索可能混入同歌手的其他歌，
+// 宁缺毋滥，避免给歌曲配上错误歌词。
 func Search(track, artist string, duration int) (*Track, error) {
 	q := url.Values{}
 	q.Set("track_name", track)
@@ -66,6 +70,9 @@ func Search(track, artist string, duration int) (*Track, error) {
 	bestDiff := int64(1 << 62)
 	for i := range list {
 		t := &list[i]
+		if !strings.EqualFold(strings.TrimSpace(t.TrackName), strings.TrimSpace(track)) {
+			continue
+		}
 		if t.SyncedLyrics == "" && t.PlainLyrics == "" {
 			continue
 		}
@@ -76,7 +83,8 @@ func Search(track, artist string, duration int) (*Track, error) {
 		if diff < 0 {
 			diff = -diff
 		}
-		if diff <= 2 && diff < bestDiff {
+		// ±5s：本地音频与平台标注常有几秒差异（片头静音/编码补齐），±2s 会漏配
+		if diff <= 5 && diff < bestDiff {
 			best, bestDiff = t, diff
 		}
 	}
@@ -86,8 +94,34 @@ func Search(track, artist string, duration int) (*Track, error) {
 	return best, nil
 }
 
-// getJSON 发起 GET 并解析 JSON；404 归一化为 errNotFound
+// statusError HTTP 非 200 错误，保留状态码用于判断是否可重试
+type statusError struct {
+	code int
+	body string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("lrclib: status %d: %s", e.code, e.body)
+}
+
+// getJSON 发起 GET 并解析 JSON；404 归一化为 errNotFound；5xx 自动重试一次（接口偶发过载）
 func getJSON(path string, out any) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		err = doGetJSON(path, out)
+		var se *statusError
+		if err == nil || IsNotFound(err) || !errors.As(err, &se) || se.code < 500 {
+			return err
+		}
+	}
+	return err
+}
+
+// doGetJSON 单次请求
+func doGetJSON(path string, out any) error {
 	req, err := http.NewRequest("GET", baseURL+path, nil)
 	if err != nil {
 		return err
@@ -103,7 +137,7 @@ func getJSON(path string, out any) error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("lrclib: status %d: %s", resp.StatusCode, string(buf))
+		return &statusError{code: resp.StatusCode, body: string(buf)}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

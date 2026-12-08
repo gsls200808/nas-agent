@@ -72,6 +72,7 @@ type BotService struct {
 	videoSvc     *VideoService
 	serverCmdSvc *ServerCommandService
 	lyricsSvc    *LyricsService
+	coverSvc     *CoverService
 
 	mu      sync.RWMutex
 	running map[int64]context.CancelFunc // bot_account.id → cancel
@@ -121,6 +122,7 @@ func NewBotService() *BotService {
 		videoSvc:     NewVideoService(),
 		serverCmdSvc: NewServerCommandService(),
 		lyricsSvc:    NewLyricsService(),
+		coverSvc:     NewCoverService(),
 		running:      make(map[int64]context.CancelFunc),
 		pending:      make(map[string]*PendingSelection),
 	}
@@ -682,6 +684,11 @@ func (s *BotService) handleMessage(ctx context.Context, accountID, userID int64,
 	case strings.HasPrefix(text, "匹配歌词 ") || strings.HasPrefix(text, "歌词匹配 "):
 		keyword := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "匹配歌词 "), "歌词匹配 "))
 		s.handleMatchLyrics(ctx, userID, msger, keyword)
+	case text == "匹配封面图" || text == "封面图匹配":
+		s.handleMatchCovers(ctx, userID, msger, "")
+	case strings.HasPrefix(text, "匹配封面图 ") || strings.HasPrefix(text, "封面图匹配 "):
+		keyword := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "匹配封面图 "), "封面图匹配 "))
+		s.handleMatchCovers(ctx, userID, msger, keyword)
 	case text == "服务器":
 		_ = msger.SendText(ctx, "格式：服务器 名称 重启 / 服务器 名称 更新DDNS")
 	case strings.HasPrefix(text, "服务器 "):
@@ -735,6 +742,34 @@ func (s *BotService) handleMatchLyrics(ctx context.Context, userID int64, msger 
 			return
 		}
 		_ = msger.SendText(ctx, FormatLyricsResult(stats, keyword))
+	}()
+}
+
+// handleMatchCovers 处理「匹配封面图」指令：为音乐目录歌曲通过公开 API 匹配封面并内嵌到元数据。
+// 批量任务耗时较长，先回复开始提示，后台执行完成后发送结果。
+func (s *BotService) handleMatchCovers(ctx context.Context, userID int64, msger chatMessenger, keyword string) {
+	scope := "全部歌曲"
+	if keyword != "" {
+		scope = "包含「" + keyword + "」的歌曲"
+	}
+	_ = msger.SendText(ctx, "开始为"+scope+"匹配封面图（iTunes / 网易云公开接口，按歌名+歌手+时长匹配；MP3/FLAC/M4A 内嵌元数据，其余格式在同目录保存同名 JPG；已有封面的自动跳过）…\n完成后会发送结果，期间请勿重复发送指令")
+
+	util.Logger.Infof("机器人收到封面匹配指令 keyword=%q", keyword)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				util.Logger.Errorf("封面匹配任务 panic: %v", r)
+			}
+		}()
+		stats, err := s.coverSvc.MatchCovers(userID, keyword, func(done, total int) {
+			_ = msger.SendText(ctx, fmt.Sprintf("封面匹配进度: %d/%d", done, total))
+		})
+		if err != nil {
+			util.Logger.Warnf("封面匹配失败: %v", err)
+			_ = msger.SendText(ctx, "封面匹配失败："+err.Error())
+			return
+		}
+		_ = msger.SendText(ctx, FormatCoverResult(stats, keyword))
 	}()
 }
 

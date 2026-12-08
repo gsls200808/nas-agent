@@ -17,3 +17,16 @@
 
 .fastRequest/
 .trae/
+
+# 测试 / 覆盖率产物
+*.test
+coverage.out
+
+# 临时文件（下载分片、编辑器交换文件等）
+*.part
+*.tmp
+*.swp
+
+# 本地环境配置（含密钥，切勿提交）
+.env
+.env.local

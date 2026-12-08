@@ -312,6 +312,11 @@ func briefErr(err error) string {
 
 // scanDir 递归扫描目录，返回全部歌曲及已有 .lrc 路径集合（小写）
 func (s *LyricsService) scanDir(cli spec.Client, dir string) ([]*SongInfo, map[string]bool, error) {
+	return scanMusicDir(cli, dir)
+}
+
+// scanMusicDir 递归扫描音乐目录，返回全部歌曲及已有 .lrc 路径集合（小写），供歌词/封面匹配共用
+func scanMusicDir(cli spec.Client, dir string) ([]*SongInfo, map[string]bool, error) {
 	var songs []*SongInfo
 	lrcSet := make(map[string]bool)
 	var walk func(string) error

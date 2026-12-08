@@ -54,6 +54,9 @@ type Song struct {
 	Artists  []struct {
 		Name string `json:"name"`
 	} `json:"artists"`
+	Album struct {
+		PicUrl string `json:"picUrl"`
+	} `json:"album"`
 }
 
 type searchResp struct {
@@ -73,6 +76,55 @@ type lyricResp struct {
 // Find 搜索并取回歌词。duration > 0 时只接受 ±5s 内的结果。
 // 歌名必须完全一致（不区分大小写），避免搜到同歌手的其他歌。
 func Find(title, artist string, duration int) (string, error) {
+	song, err := searchSong(title, artist, duration)
+	if err != nil {
+		return "", err
+	}
+	return fetchLyric(song.ID)
+}
+
+// FindCover 按歌名 + 歌手搜索并返回专辑封面 URL（未收录返回 IsNotFound 错误）。
+// 复用歌词搜索的限速与风控退避，避免批量匹配时触发网易云风控。
+func FindCover(title, artist string, duration int) (string, error) {
+	song, err := searchSong(title, artist, duration)
+	if err != nil {
+		return "", err
+	}
+	if u := normalizeCoverURL(song.Album.PicUrl); u != "" {
+		return u, nil
+	}
+	// 部分搜索接口不带 picUrl，按歌曲 ID 补查详情
+	var detail struct {
+		Code  int `json:"code"`
+		Songs []struct {
+			Album struct {
+				PicUrl string `json:"picUrl"`
+			} `json:"album"`
+		} `json:"songs"`
+	}
+	u := fmt.Sprintf("%s/api/song/detail?ids=%%5B%d%%5D", baseURL, song.ID)
+	if err := getJSON(u, &detail); err != nil {
+		return "", err
+	}
+	if detail.Code == 200 && len(detail.Songs) > 0 {
+		if pic := normalizeCoverURL(detail.Songs[0].Album.PicUrl); pic != "" {
+			return pic, nil
+		}
+	}
+	return "", errNotFound
+}
+
+// normalizeCoverURL 网易云封面地址常以 // 开头，补上 https 协议
+func normalizeCoverURL(u string) string {
+	u = strings.TrimSpace(u)
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	return u
+}
+
+// searchSong 搜索并按「歌名一致 + 歌手匹配 + 时长 ±5s」挑出最合适的歌曲
+func searchSong(title, artist string, duration int) (*Song, error) {
 	kw := strings.TrimSpace(title)
 	if a := strings.TrimSpace(artist); a != "" {
 		kw += " " + a
@@ -87,7 +139,7 @@ func Find(title, artist string, duration int) (string, error) {
 		}
 		sr = searchResp{}
 		if err := getJSON(u, &sr); err != nil {
-			return "", err
+			return nil, err
 		}
 		if sr.Code == 405 || sr.Code == 406 {
 			continue // 限流：退避后重试
@@ -95,9 +147,9 @@ func Find(title, artist string, duration int) (string, error) {
 		break
 	}
 	if sr.Code != 200 {
-		return "", fmt.Errorf("netease: search rejected, code %d", sr.Code)
+		return nil, fmt.Errorf("netease: search rejected, code %d", sr.Code)
 	}
-	var bestID int64
+	var best *Song
 	bestDiff := int64(1 << 62)
 	for i := range sr.Result.Songs {
 		s := &sr.Result.Songs[i]
@@ -108,7 +160,7 @@ func Find(title, artist string, duration int) (string, error) {
 			continue
 		}
 		if duration <= 0 {
-			bestID = s.ID
+			best = s
 			break
 		}
 		diff := int64(s.Duration/1000) - int64(duration)
@@ -117,13 +169,13 @@ func Find(title, artist string, duration int) (string, error) {
 		}
 		// ±5s：本地音频与平台标注常有几秒差异（片头静音/编码补齐），±2s 会漏配
 		if diff <= 5 && diff < bestDiff {
-			bestID, bestDiff = s.ID, diff
+			best, bestDiff = s, diff
 		}
 	}
-	if bestID == 0 {
-		return "", errNotFound
+	if best == nil {
+		return nil, errNotFound
 	}
-	return fetchLyric(bestID)
+	return best, nil
 }
 
 // artistMatch 任一歌手名与目标歌手互为包含即算匹配（兼容「陈奕迅」「韩红&陈奕迅」等写法）
